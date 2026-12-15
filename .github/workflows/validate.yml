@@ -8,7 +8,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -16,19 +16,27 @@ jobs:
           fetch-depth: 2
       - name: Validate submission
         run: python3 validator.py
-      - name: Install pinned Rust
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
-      - name: Verify candidate
-        working-directory: ${{ runner.temp }}/aicoder-source
-        shell: bash
+      - name: Prepare isolated execution
         run: |
           set -euo pipefail
-          unset GITHUB_TOKEN GH_TOKEN ACTIONS_RUNTIME_TOKEN
-          cargo +1.100.1 fmt --all -- --check
-          cargo +1.100.1 check --locked --all-targets --all-features
-          cargo +1.100.1 clippy --workspace --all-targets --all-features --locked -- -D warnings
-          cargo +1.100.1 test --locked --all-targets
-          node --test tests/workspace_stream.cjs tests/workspace_history.cjs
-          git diff --cached --check
+          sudo mkdir -p /opt/aicoder-validation
+          sudo cp -a "$RUNNER_TEMP/aicoder-source" /opt/aicoder-validation/source
+          sudo rm -rf /opt/aicoder-validation/source/.git
+          sudo chown -R root:root /opt/aicoder-validation/source
+          sudo chmod -R a-w /opt/aicoder-validation/source
+          sudo chmod -R a+rX /opt/aicoder-validation/source
+          sudo docker build -t aicoder-validator-local -f Containerfile .
+          sudo docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 --pids-limit 1024 --tmpfs /tmp:rw,nosuid,nodev,exec,size=8g --mount type=bind,src=/opt/aicoder-validation/source,dst=/source,readonly aicoder-validator-local /bin/bash -c 'set -eu; test ! -w /source/src; test ! -e /var/run/docker.sock; test ! -e /home/runner; test -z "${GITHUB_TOKEN:-}${GH_TOKEN:-}${ACTIONS_RUNTIME_TOKEN:-}"; echo ISOLATION_PROBE_OK'
+      - name: Fetch locked dependencies without running candidate
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dependency-cache"
+          chmod 777 "$RUNNER_TEMP/dependency-cache"
+          sudo docker run --rm --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 --mount type=bind,src=/opt/aicoder-validation/source,dst=/source,readonly --mount type=bind,src="$RUNNER_TEMP/dependency-cache",dst=/cargo aicoder-validator-local /bin/bash -c 'cd /source; cargo fetch --locked'
+      - name: Verify candidate offline
+        run: |
+          set -euo pipefail
+          sudo docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 --pids-limit 1024 --tmpfs /tmp:rw,nosuid,nodev,exec,size=10g --mount type=bind,src=/opt/aicoder-validation/source,dst=/source,readonly --mount type=bind,src="$RUNNER_TEMP/dependency-cache",dst=/cargo,readonly aicoder-validator-local /bin/bash -c 'set -euo pipefail; cp -a /cargo /tmp/cargo; export CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/target CARGO_NET_OFFLINE=true HOME=/tmp; cd /source; cargo fmt --all -- --check; cargo check --locked --all-targets --all-features; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; cargo test --locked --all-targets; node --test tests/workspace_stream.cjs tests/workspace_history.cjs' > "$RUNNER_TEMP/candidate.log" 2>&1 || { sed 's/^/[candidate] /' "$RUNNER_TEMP/candidate.log" | sed 's/::/[colon-pair]/g'; exit 1; }
+          sed 's/^/[candidate] /' "$RUNNER_TEMP/candidate.log" | sed 's/::/[colon-pair]/g'
       - name: Confirm tested source identity
         run: python3 validator.py --verify
