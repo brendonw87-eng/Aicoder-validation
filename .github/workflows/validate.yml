@@ -1,0 +1,34 @@
+name: Isolated patch validation
+on:
+  push:
+    branches: [main]
+    paths: ['requests/**']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Validate submission
+        run: python3 validator.py
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+      - name: Verify candidate
+        working-directory: ${{ runner.temp }}/aicoder-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN ACTIONS_RUNTIME_TOKEN
+          cargo +1.100.1 fmt --all -- --check
+          cargo +1.100.1 check --locked --all-targets --all-features
+          cargo +1.100.1 clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo +1.100.1 test --locked --all-targets
+          node --test tests/workspace_stream.cjs tests/workspace_history.cjs
+          git diff --cached --check
+      - name: Confirm tested source identity
+        run: python3 validator.py --verify
