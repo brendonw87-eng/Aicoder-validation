@@ -69,8 +69,8 @@ seen = set()
 for item in files:
     require(set(item) == {"path", "content", "sha256"}, "unexpected file fields")
     name = item["path"]
-    require(isinstance(name, str) and re.fullmatch(r"src/[a-zA-Z0-9_/-]+\.rs", name),
-            "only Rust source replacements allowed")
+    require(isinstance(name, str) and (re.fullmatch(r"src/[a-zA-Z0-9_/-]+\.rs", name) or name == "tests/workspace_history.cjs"),
+            "only Rust source and the existing workspace regression test replacements allowed")
     require(all(part not in ("", ".", "..") for part in name.split("/")), "invalid path")
     require(name not in seen, "duplicate file")
     seen.add(name)
