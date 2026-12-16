@@ -1,0 +1,166 @@
+name: Native Windows installer acceptance (one-time)
+on:
+  push:
+    branches: ['verification/windows-installer-885829e']
+    paths: ['.github/workflows/windows-install-smoke.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: brendonw87-eng/Aicoder
+          ref: 885829e78264f06c1a0b0323e0a62007fccd5870
+          path: application
+          persist-credentials: false
+      - name: Verify exact application identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = git -C application rev-parse HEAD
+          if ($sha -ne '885829e78264f06c1a0b0323e0a62007fccd5870') { throw 'Unexpected application HEAD' }
+          $blob = git -C application hash-object install.ps1
+          if ($blob -ne 'e646447430dc1ae758d9ebf87479c930b0afdc49') { throw 'Unexpected installer blob' }
+          Write-Host "APPLICATION_SHA=$sha INSTALLER_BLOB=$blob"
+      - name: Retrieve exact accepted CI bundle if permitted
+        shell: pwsh
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'aicoder-windows-smoke'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip = Join-Path $dir 'bundle.zip'
+          # Official, authenticated, read-only artifact endpoint. No credentials are persisted or passed to the executable.
+          & curl.exe --fail --silent --location --max-time 90 --header "Authorization: Bearer $env:READ_TOKEN" --header 'Accept: application/vnd.github+json' --output $zip 'https://api.github.com/repos/brendonw87-eng/Aicoder/actions/artifacts/16950256329/zip'
+          $download = $LASTEXITCODE
+          Remove-Item Env:READ_TOKEN
+          if ($download -ne 0) {
+            Remove-Item $zip -ErrorAction SilentlyContinue
+            Set-Content -Path (Join-Path $dir 'mode.txt') -Value 'native-rebuild'
+            Write-Host "Artifact access unavailable (curl exit $download); use exact-source native rebuild; this will not claim cross-compiled archive acceptance."
+            exit 0
+          }
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($actual -ne '59c2cddf7f1ff1cc1aedb5a1b6ad98ea07180e0b44f6dee5538c1308cb7cdcae') { throw 'Artifact digest mismatch; refuse execution' }
+          Set-Content -Path (Join-Path $dir 'mode.txt') -Value 'exact-ci-artifact'
+          Write-Host "EXACT_CI_ARTIFACT_SHA256=$actual"
+      - name: Build exact source only if cross-repository artifact access was denied
+        shell: pwsh
+        working-directory: application
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'aicoder-windows-smoke'
+          if ((Get-Content (Join-Path $dir 'mode.txt')).Trim() -ne 'native-rebuild') { exit 0 }
+          $channel = ((Get-Content rust-toolchain.toml | Select-String '^channel = "([^"]+)"').Matches.Groups[1].Value)
+          if (-not $channel) { throw 'Missing pinned Rust toolchain' }
+          rustup toolchain install $channel --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Toolchain installation failed' }
+          $env:GOSHCODER_VERSION = '2.3.6-dev+885829e'
+          cargo build --release --locked --bin goshcoder
+          if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
+          $package = Join-Path $dir 'native-package'
+          New-Item -ItemType Directory $package -Force | Out-Null
+          Copy-Item target/release/goshcoder.exe (Join-Path $package 'goshcoder.exe')
+          Compress-Archive -LiteralPath (Join-Path $package 'goshcoder.exe') -DestinationPath (Join-Path $dir 'goshcoder_2.3.6-dev+885829e_windows_amd64.zip')
+          Write-Host 'NATIVE_EXACT_SOURCE_BUILD_OK (not the original CI archive)'
+      - name: Native PowerShell install, tamper rejection, and real packaged graphical setup
+        shell: bash
+        run: |
+          python -I - <<'PY'
+          import functools, hashlib, http.server, json, os, pathlib, queue, re, shutil, struct, subprocess, sys, tempfile, threading, urllib.error, urllib.request, zipfile
+          assert sys.platform == 'win32', sys.platform
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'aicoder-windows-smoke'
+          app = pathlib.Path('application').resolve()
+          mode = (root / 'mode.txt').read_text(encoding='utf-8-sig').strip()
+          version = '2.3.6-dev+885829e'
+          archive_name = f'goshcoder_{version}_windows_amd64.zip'
+          archive = root / archive_name
+          if mode == 'exact-ci-artifact':
+              with zipfile.ZipFile(root / 'bundle.zip') as outer:
+                  assert sorted(outer.namelist()) == sorted([archive_name, f'goshcoder_{version}_linux_amd64.tar.gz', f'goshcoder_{version}_linux_arm64.tar.gz'])
+                  data = outer.read(archive_name)
+                  assert hashlib.sha256(data).hexdigest() == '8781492c4f4e92c98709187554d57cc16538cc05196e56adbefcc9b4acb42ef9'
+                  archive.write_bytes(data)
+          else:
+              assert mode == 'native-rebuild' and archive.is_file()
+          with zipfile.ZipFile(archive) as inner:
+              files = [n for n in inner.namelist() if n == 'goshcoder.exe' or n.endswith('/goshcoder.exe')]
+              assert len(files) == 1
+              expected = inner.read(files[0])
+              assert expected[:2] == b'MZ'
+              pe = struct.unpack_from('<I', expected, 0x3c)[0]
+              assert expected[pe:pe+4] == b'PE\0\0' and struct.unpack_from('<H', expected, pe+4)[0] == 0x8664
+          pwsh = shutil.which('pwsh')
+          assert pwsh
+          class Quiet(http.server.SimpleHTTPRequestHandler):
+              def log_message(self, *args): pass
+          with tempfile.TemporaryDirectory(dir=root, prefix='isolated-') as folder:
+              w = pathlib.Path(folder)
+              release = w / 'download' / version
+              release.mkdir(parents=True)
+              served = release / archive_name
+              shutil.copyfile(archive, served)
+              digest = hashlib.sha256(served.read_bytes()).hexdigest()
+              (release / 'checksums.txt').write_text(f'{digest}  {archive_name}\n', encoding='ascii')
+              home = w / 'home'; temp = w / 'temp'; project = w / 'project'
+              for p in (home, temp, project, home/'appdata', home/'localappdata', home/'config', home/'data'): p.mkdir()
+              server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Quiet, directory=w))
+              worker = threading.Thread(target=server.serve_forever, daemon=True); worker.start()
+              env = {k: os.environ[k] for k in ('SystemRoot','WINDIR','COMSPEC','PROCESSOR_ARCHITECTURE','PROCESSOR_ARCHITEW6432','PATHEXT') if k in os.environ}
+              env.update({'PATH': str(pathlib.Path(pwsh).parent) + os.pathsep + str(pathlib.Path(os.environ['SystemRoot'])/'System32'),
+                          'HOME': str(home), 'USERPROFILE': str(home), 'APPDATA': str(home/'appdata'), 'LOCALAPPDATA': str(home/'localappdata'),
+                          'XDG_CONFIG_HOME': str(home/'config'), 'XDG_DATA_HOME': str(home/'data'), 'TEMP': str(temp), 'TMP': str(temp),
+                          'GOSHCODER_DOWNLOAD_BASE': f'http://127.0.0.1:{server.server_port}/download'})
+              proc = None
+              try:
+                  def install(dest):
+                      return subprocess.run([pwsh,'-NoLogo','-NoProfile','-NonInteractive','-File',str(app/'install.ps1'),'-Version',version,'-InstallDir',str(dest),'-NoModifyPath'],cwd=project,env=env,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=90)
+                  good = install(w/'bin')
+                  if good.returncode: print((good.stdout+good.stderr)[-3000:])
+                  assert good.returncode == 0 and 'checksum verified' in good.stdout and 'Production inference remains on hold' in good.stdout
+                  exe = w/'bin'/'goshcoder.exe'
+                  assert exe.read_bytes() == expected
+                  ver = subprocess.check_output([str(exe),'version'],cwd=project,env=env,text=True,timeout=15).strip()
+                  assert ver == f'goshcoder {version}', ver
+                  print(f'WINDOWS_INSTALL_OK mode={mode} archive_sha256={digest} version={ver}', flush=True)
+                  with served.open('ab') as f: f.write(b'tampered')
+                  bad = install(w/'rejected')
+                  assert bad.returncode != 0 and 'checksum mismatch' in bad.stdout+bad.stderr and not (w/'rejected'/'goshcoder.exe').exists()
+                  print('WINDOWS_TAMPER_REJECTION_OK', flush=True)
+                  setup = subprocess.check_output([str(exe),'workspace','setup'],cwd=project,env=env,text=True,timeout=15)
+                  assert 'No eligible models' in setup and 'No API keys' in setup
+                  proc = subprocess.Popen([str(exe),'workspace','--graphical-setup'],cwd=project,env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+                  lines = queue.Queue()
+                  threading.Thread(target=lambda: lines.put(proc.stdout.readline()),daemon=True).start()
+                  line = lines.get(timeout=15)
+                  m = re.search(r'http://127\.0\.0\.1:(\d+)/#([a-f0-9]{64})',line)
+                  assert m, 'private setup URL missing'
+                  origin = f'http://127.0.0.1:{m[1]}'; token = m[2]
+                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                  def req(body=None, auth=None, source=origin):
+                      headers = {} if body is None else {'Content-Type':'text/plain;charset=UTF-8','X-Aicoder-Token':auth or '', 'Origin':source}
+                      request=urllib.request.Request(origin+('/' if body is None else '/chat'),data=None if body is None else body.encode(),headers=headers)
+                      try:
+                          with opener.open(request,timeout=5) as q: return q.status,q.read().decode(),q.headers
+                      except urllib.error.HTTPError as x: return x.code,x.read().decode(),x.headers
+                  status,page,headers=req()
+                  assert status==200 and 'Welcome to Aicoder' in page and 'id="choose" disabled' in page and headers.get('Cache-Control')=='no-store'
+                  status,data,_=req('models',token)
+                  assert status==200 and json.loads(data)=={'models':[]}
+                  assert req('models','0'*64)[0]==403
+                  assert req('models',token,'https://example.invalid')[0]==403
+                  assert req(json.dumps({'model':'openai/gpt-4o','confirm':True}),token)[0]==400
+                  print('WINDOWS_GRAPHICAL_SETUP_OK (actual installed binary; inference held; no model admitted)',flush=True)
+              finally:
+                  if proc is not None:
+                      proc.terminate()
+                      try: proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                  server.shutdown(); server.server_close()
+          print('WINDOWS_OPERATIONAL_SMOKE_OK',flush=True)
+          PY
