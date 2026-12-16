@@ -1,0 +1,180 @@
+name: Native Windows installer acceptance (one-time)
+on:
+  push:
+    branches: ['verification/windows-installer-96c4ca1']
+    paths: ['.github/workflows/windows-install-smoke.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: brendonw87-eng/Aicoder
+          ref: 96c4ca1656b5135abd11f3f598e4a17396704c93
+          path: application
+          persist-credentials: false
+      - name: Verify exact application identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = git -C application rev-parse HEAD
+          if ($sha -ne '96c4ca1656b5135abd11f3f598e4a17396704c93') { throw 'Unexpected application HEAD' }
+          $blob = git -C application hash-object install.ps1
+          if ($blob -ne 'f3c7c062330db9d53c9954653ae4aab24944ff02') { throw 'Unexpected installer blob' }
+          $tree = git -C application rev-parse 'HEAD^{tree}'
+          if ($tree -ne 'a373c922f630e85081dbdbeb62604a6673dd5af2') { throw 'Unexpected application tree' }
+          Write-Host "APPLICATION_SHA=$sha INSTALLER_BLOB=$blob TREE=$tree"
+      - name: Retrieve exact already accepted CI archive
+        shell: pwsh
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'aicoder-windows-smoke'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip = Join-Path $dir 'bundle.zip'
+          $api = 'https://api.github.com/repos/brendonw87-eng/Aicoder'
+          $headers = @{ Authorization = "Bearer $env:READ_TOKEN"; Accept = 'application/vnd.github+json' }
+          try {
+              $run = Invoke-RestMethod -Uri "$api/actions/runs/49748189876" -Headers $headers -TimeoutSec 30
+              if ($run.head_sha -ne '96c4ca1656b5135abd11f3f598e4a17396704c93' -or $run.event -ne 'pull_request' -or $run.status -ne 'completed') { throw 'Unexpected CI source identity or state' }
+              if ($run.conclusion -ne 'success') { throw 'Exact CI did not pass; do not execute package' }
+              $list = Invoke-RestMethod -Uri "$api/actions/runs/49748189876/artifacts" -Headers $headers -TimeoutSec 30
+              $matches = @($list.artifacts | Where-Object { $_.name -eq 'goshcoder-Linux' -and -not $_.expired })
+              if ($matches.Count -ne 1) { throw 'Missing or ambiguous exact CI artifact' }
+              $artifact = $matches[0]
+              if ($artifact.workflow_run.head_sha -ne '96c4ca1656b5135abd11f3f598e4a17396704c93' -or $artifact.digest -notmatch '^sha256:[a-f0-9]{64}$') { throw 'Artifact identity or digest missing' }
+              $expected = $artifact.digest.Substring(7)
+              if ($artifact.id -ne 16975532878 -or $expected -ne 'a65d03b2926b7a03b6513fae5f39740f16be14232df1d7a12e19995dc3e7eae3') { throw 'Artifact differs from independently verified metadata' }
+              & curl.exe --fail --silent --location --max-time 90 --header "Authorization: Bearer $env:READ_TOKEN" --header 'Accept: application/vnd.github+json' --output $zip "$api/actions/artifacts/$($artifact.id)/zip"
+              if ($LASTEXITCODE -ne 0) { throw 'Exact CI artifact unavailable; do not substitute' }
+              $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) { throw 'Artifact digest mismatch; refuse execution' }
+              Write-Host "EXACT_CI_ARTIFACT_ID=$($artifact.id) SHA256=$actual"
+              Set-Content -Path (Join-Path $dir 'mode.txt') -Value 'exact-ci-artifact'
+          } finally {
+              Remove-Item Env:READ_TOKEN -ErrorAction SilentlyContinue
+          }
+      - name: Native PowerShell install, tamper rejection, and real packaged graphical setup
+        shell: bash
+        run: |
+          python -I - <<'PY'
+          import functools, hashlib, http.server, json, os, pathlib, queue, re, shutil, struct, subprocess, sys, tempfile, threading, urllib.error, urllib.request, zipfile
+          assert sys.platform == 'win32', sys.platform
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'aicoder-windows-smoke'
+          app = pathlib.Path('application').resolve()
+          mode = (root / 'mode.txt').read_text(encoding='utf-8-sig').strip()
+          version = '2.3.6-dev+ba8360a'
+          archive_name = f'goshcoder_{version}_windows_amd64.zip'
+          archive = root / archive_name
+          if mode == 'exact-ci-artifact':
+              with zipfile.ZipFile(root / 'bundle.zip') as outer:
+                  assert sorted(outer.namelist()) == sorted([archive_name, f'goshcoder_{version}_linux_amd64.tar.gz', f'goshcoder_{version}_linux_arm64.tar.gz'])
+                  data = outer.read(archive_name)
+                  print(f'EXACT_WINDOWS_INNER_SHA256={hashlib.sha256(data).hexdigest()}', flush=True)
+                  archive.write_bytes(data)
+          else:
+              raise AssertionError('Exact CI archive required')
+          with zipfile.ZipFile(archive) as inner:
+              files = [n for n in inner.namelist() if n == 'goshcoder.exe' or n.endswith('/goshcoder.exe')]
+              assert len(files) == 1
+              expected = inner.read(files[0])
+              assert expected[:2] == b'MZ'
+              pe = struct.unpack_from('<I', expected, 0x3c)[0]
+              assert expected[pe:pe+4] == b'PE\0\0' and struct.unpack_from('<H', expected, pe+4)[0] == 0x8664
+          pwsh = shutil.which('pwsh')
+          assert pwsh
+          class Quiet(http.server.SimpleHTTPRequestHandler):
+              def log_message(self, *args): pass
+          with tempfile.TemporaryDirectory(dir=root, prefix='isolated-') as folder:
+              w = pathlib.Path(folder)
+              release = w / 'download' / version
+              release.mkdir(parents=True)
+              served = release / archive_name
+              shutil.copyfile(archive, served)
+              digest = hashlib.sha256(served.read_bytes()).hexdigest()
+              (release / 'checksums.txt').write_text(f'{digest}  {archive_name}\n', encoding='ascii')
+              home = w / 'home'; temp = w / 'temp'; project = w / 'project'
+              for p in (home, temp, project, home/'appdata', home/'localappdata', home/'config', home/'data'): p.mkdir()
+              server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Quiet, directory=w))
+              worker = threading.Thread(target=server.serve_forever, daemon=True); worker.start()
+              env = {k: os.environ[k] for k in ('SystemRoot','WINDIR','COMSPEC','PROCESSOR_ARCHITECTURE','PROCESSOR_ARCHITEW6432','PATHEXT') if k in os.environ}
+              env.update({'PATH': str(pathlib.Path(pwsh).parent) + os.pathsep + str(pathlib.Path(os.environ['SystemRoot'])/'System32'),
+                          'HOME': str(home), 'USERPROFILE': str(home), 'APPDATA': str(home/'appdata'), 'LOCALAPPDATA': str(home/'localappdata'),
+                          'XDG_CONFIG_HOME': str(home/'config'), 'XDG_DATA_HOME': str(home/'data'), 'TEMP': str(temp), 'TMP': str(temp),
+                          'GOSHCODER_DOWNLOAD_BASE': f'http://127.0.0.1:{server.server_port}/download'})
+              proc = None
+              try:
+                  def install(dest):
+                      return subprocess.run([pwsh,'-NoLogo','-NoProfile','-NonInteractive','-File',str(app/'install.ps1'),'-Version',version,'-InstallDir',str(dest),'-NoModifyPath'],cwd=project,env=env,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=90)
+                  good = install(w/'bin')
+                  if good.returncode: print((good.stdout+good.stderr)[-3000:])
+                  assert good.returncode == 0 and 'checksum verified' in good.stdout and 'Free API: named zero-cost routes only.' in good.stdout and 'Paid API and Mixed require explicit per-model approval.' in good.stdout and 'Subscription admission remains restricted' in good.stdout
+                  exe = w/'bin'/'goshcoder.exe'
+                  assert exe.read_bytes() == expected
+                  ver = subprocess.check_output([str(exe),'version'],cwd=project,env=env,text=True,timeout=15).strip()
+                  assert ver == f'goshcoder {version}', ver
+                  print(f'WINDOWS_INSTALL_OK mode={mode} archive_sha256={digest} version={ver}', flush=True)
+                  with served.open('ab') as f: f.write(b'tampered')
+                  bad = install(w/'rejected')
+                  assert bad.returncode != 0 and 'checksum mismatch' in bad.stdout+bad.stderr and not (w/'rejected'/'goshcoder.exe').exists()
+                  print('WINDOWS_TAMPER_REJECTION_OK', flush=True)
+                  setup = subprocess.check_output([str(exe),'workspace','setup'],cwd=project,env=env,text=True,timeout=15)
+                  assert all(f'{label}: 0 eligible configured models' in setup for label in ('Free API','Subscription','Paid API','Mixed')) and 'No silent metered fallback' in setup
+                  proc = subprocess.Popen([str(exe),'workspace','--graphical-setup'],cwd=project,env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+                  lines = queue.Queue()
+                  threading.Thread(target=lambda: lines.put(proc.stdout.readline()),daemon=True).start()
+                  line = lines.get(timeout=15)
+                  m = re.search(r'http://127\.0\.0\.1:(\d+)/#([a-f0-9]{64})',line)
+                  assert m, 'private setup URL missing'
+                  origin = f'http://127.0.0.1:{m[1]}'; token = m[2]
+                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                  def req(body=None, auth=None, source=None):
+                      headers = {} if body is None else {'Content-Type':'text/plain;charset=UTF-8','X-Aicoder-Token':auth or '', 'Origin':source or origin}
+                      request=urllib.request.Request(origin+('/' if body is None else '/chat'),data=None if body is None else body.encode(),headers=headers)
+                      try:
+                          with opener.open(request,timeout=5) as q: return q.status,q.read().decode(),q.headers
+                      except urllib.error.HTTPError as x: return x.code,x.read().decode(),x.headers
+                  status,page,headers=req()
+                  assert status==200 and 'Welcome to Aicoder' in page and 'id="choose" disabled' in page and headers.get('Cache-Control')=='no-store'
+                  assert '<select id="billingMode"><option value="free-api">' in page
+                  for mode_name in ('free-api','subscription','paid-api','mixed'):
+                      assert f'value="{mode_name}"' in page
+                      status,data,_=req(f'models:{mode_name}',token)
+                      assert status==200 and json.loads(data)=={'models':[], 'paid':[]}
+                      rejected=json.dumps({'mode':mode_name,'model':'openai/gpt-4o','confirm':True,'paid':[],'authorize_paid':False})
+                      assert req(rejected,token)[0]==400
+                  assert req('models','0'*64)[0]==403
+                  assert req('models',token,'https://example.invalid')[0]==403
+                  assert req(json.dumps({'model':'openai/gpt-4o','confirm':True}),token)[0]==400
+                  print('WINDOWS_GRAPHICAL_SETUP_OK (actual installed binary; Free API default; four modes; no credentials or model admitted)',flush=True)
+                  proc.terminate()
+                  proc.wait(timeout=5)
+                  proc = subprocess.Popen([str(exe),'workspace','--free-api-setup'],cwd=project,env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+                  lines = queue.Queue()
+                  threading.Thread(target=lambda: lines.put(proc.stdout.readline()),daemon=True).start()
+                  line = lines.get(timeout=15)
+                  m = re.search(r'http://127\.0\.0\.1:(\d+)/#([a-f0-9]{64})',line)
+                  assert m, 'private Free API setup URL missing'
+                  origin = f'http://127.0.0.1:{m[1]}'; token = m[2]
+                  status,page,headers=req()
+                  assert status==200 and '<select id="billingMode"><option value="free-api">Free API (zero cost)</option></select>' in page
+                  assert 'id="choose" disabled' in page and headers.get('Cache-Control')=='no-store'
+                  status,data,_=req('models:free-api',token)
+                  assert status==200 and json.loads(data)=={'models':[], 'paid':[]}
+                  for mode_name in ('subscription','paid-api','mixed'):
+                      assert req(f'models:{mode_name}',token)[0]==400
+                  assert req('models:free-api','0'*64)[0]==403
+                  print('WINDOWS_FREE_API_ONLY_SETUP_OK',flush=True)
+              finally:
+                  if proc is not None:
+                      proc.terminate()
+                      try: proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                  server.shutdown(); server.server_close()
+          print('WINDOWS_OPERATIONAL_SMOKE_OK',flush=True)
+          PY
