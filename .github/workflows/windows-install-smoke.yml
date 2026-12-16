@@ -63,7 +63,7 @@ jobs:
         shell: bash
         run: |
           python -I - <<'PY'
-          import functools, hashlib, http.server, json, os, pathlib, queue, re, shutil, struct, subprocess, sys, tempfile, threading, urllib.error, urllib.request, zipfile
+          import functools, hashlib, http.server, json, os, pathlib, queue, re, shutil, socket, struct, subprocess, sys, tempfile, threading, urllib.error, urllib.request, zipfile
           assert sys.platform == 'win32', sys.platform
           root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'aicoder-windows-smoke'
           app = pathlib.Path('application').resolve()
@@ -144,6 +144,27 @@ jobs:
                           # Do not read a body that is not used by these assertions.
                           try: return x.code,'',x.headers
                           finally: x.close()
+                  def rejection_status(body, auth, source=None):
+                      # Send complete bounded request in one write: the server refuses
+                      # unauthorized requests before consuming a body. Separate TCP
+                      # writes can race Windows connection close and reset the client.
+                      payload = body.encode()
+                      host = origin.removeprefix('http://')
+                      header = (f'POST /chat HTTP/1.1\r\nHost: {host}\r\n'
+                                f'Origin: {source or origin}\r\nX-Aicoder-Token: {auth}\r\n'
+                                f'Content-Type: text/plain;charset=UTF-8\r\nContent-Length: {len(payload)}\r\n'
+                                'Connection: close\r\n\r\n').encode()
+                      with socket.create_connection(('127.0.0.1',int(host.rsplit(':',1)[1])),timeout=5) as connection:
+                          connection.sendall(header + payload)
+                          connection.shutdown(socket.SHUT_WR)
+                          response = b''
+                          while b'\r\n' not in response and len(response)<1024:
+                              part = connection.recv(1024)
+                              if not part: break
+                              response += part
+                          line = response.split(b'\r\n',1)[0]
+                          assert re.fullmatch(rb'HTTP/1\.1 (400 Bad Request|403 Forbidden)',line), 'Expected explicit rejection status line'
+                          return int(line.split()[1])
                   status,page,headers=req()
                   assert status==200 and 'Welcome to Aicoder' in page and 'id="choose" disabled' in page and headers.get('Cache-Control')=='no-store'
                   assert '<select id="billingMode"><option value="free-api">' in page
@@ -152,10 +173,10 @@ jobs:
                       status,data,_=req(f'models:{mode_name}',token)
                       assert status==200 and json.loads(data)=={'models':[], 'paid':[]}
                       rejected=json.dumps({'mode':mode_name,'model':'openai/gpt-4o','confirm':True,'paid':[],'authorize_paid':False})
-                      assert req(rejected,token)[0]==400
-                  assert req('models','0'*64)[0]==403
-                  assert req('models',token,'https://example.invalid')[0]==403
-                  assert req(json.dumps({'model':'openai/gpt-4o','confirm':True}),token)[0]==400
+                      assert rejection_status(rejected,token)==400
+                  assert rejection_status('models','0'*64)==403
+                  assert rejection_status('models',token,'https://example.invalid')==403
+                  assert rejection_status(json.dumps({'model':'openai/gpt-4o','confirm':True}),token)==400
                   print('WINDOWS_GRAPHICAL_SETUP_OK (actual installed binary; Free API default; four modes; no credentials or model admitted)',flush=True)
                   proc.terminate()
                   proc.wait(timeout=5)
@@ -172,8 +193,8 @@ jobs:
                   status,data,_=req('models:free-api',token)
                   assert status==200 and json.loads(data)=={'models':[], 'paid':[]}
                   for mode_name in ('subscription','paid-api','mixed'):
-                      assert req(f'models:{mode_name}',token)[0]==400
-                  assert req('models:free-api','0'*64)[0]==403
+                      assert rejection_status(f'models:{mode_name}',token)==400
+                  assert rejection_status('models:free-api','0'*64)==403
                   print('WINDOWS_FREE_API_ONLY_SETUP_OK',flush=True)
               finally:
                   if proc is not None:
